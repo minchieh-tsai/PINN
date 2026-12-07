@@ -136,6 +136,17 @@ training:
   seed: 42
   device: auto
   dtype: float64
+  checkpoint_selection: legacy
+  causal:
+    enabled: false
+    time_sampling: iid
+    num_bins: 16
+    gate_scale: average_rate
+    rate_floor: 1.0e-8
+    epsilon_mode: fixed
+    epsilon: 1.0
+    epsilon_schedule: [0.01, 0.1, 1.0, 10.0, 100.0]
+    convergence_delta: 0.99
   smoothness_batch_size: 2048
   adam_steps: 20000
   adam_lr: 3.0e-4

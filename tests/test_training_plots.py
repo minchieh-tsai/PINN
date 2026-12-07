@@ -1,5 +1,6 @@
 from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
 
@@ -49,6 +50,16 @@ class TrainingPlotTests(unittest.TestCase):
         self.assertAlmostEqual(weighted.loc[0, "dice"], 6.0)
         self.assertAlmostEqual(weighted.loc[0, "pde"], 1.0)
 
+    def test_weighted_pde_prefers_causal_column_with_legacy_fallback(self):
+        causal_frame = pd.DataFrame({"pde_loss": [4.0], "pde_causal_loss": [1.5]})
+        legacy_frame = pd.DataFrame({"pde_loss": [4.0]})
+
+        causal = training_plots.weighted_loss_components(causal_frame, {"pde": 0.2})
+        legacy = training_plots.weighted_loss_components(legacy_frame, {"pde": 0.2})
+
+        self.assertAlmostEqual(causal.loc[0, "pde"], 0.3)
+        self.assertAlmostEqual(legacy.loc[0, "pde"], 0.8)
+
     def test_loss_component_fractions_sum_to_one_and_handle_zero_rows(self):
         weighted = pd.DataFrame({"sdf": [1.0, 0.0], "dice": [3.0, 0.0]})
 
@@ -74,6 +85,35 @@ class TrainingPlotTests(unittest.TestCase):
 
         self.assertAlmostEqual(weighted.loc[0, "normal_consistency"], 0.04)
         self.assertAlmostEqual(weighted.loc[0, "velocity_smoothness"], 0.005)
+
+    def test_causal_diagnostic_plot_is_written(self):
+        training_frame = pd.DataFrame(
+            {
+                "step": [1, 2],
+                "pde_loss": [2.0, 1.0],
+                "pde_causal_loss": [1.5, 0.8],
+                "causal_epsilon": [1.0, 1.0],
+                "causal_min_weight": [0.2, 0.4],
+                "causal_mean_weight": [0.6, 0.7],
+                "causal_last_weight": [0.2, 0.4],
+            }
+        )
+        bin_frame = pd.DataFrame(
+            {
+                "step": [1, 1, 2, 2],
+                "bin_index": [0, 1, 0, 1],
+                "pde_bin_raw_loss": [1.0, 3.0, 0.5, 1.5],
+                "causal_weight": [1.0, 0.2, 1.0, 0.4],
+                "epsilon": [1.0, 1.0, 1.0, 1.0],
+            }
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "causal.png"
+            training_plots._plot_causal_diagnostics(
+                "deposition", training_frame, bin_frame, output
+            )
+            self.assertTrue(output.exists())
+            self.assertGreater(output.stat().st_size, 0)
 
 
 if __name__ == "__main__":

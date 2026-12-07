@@ -61,7 +61,10 @@ def weighted_loss_components(frame: pd.DataFrame, loss_config: Mapping[str, obje
     weighted: Dict[str, pd.Series] = {}
     for component in available_loss_components(frame):
         weight = float(loss_config.get(component.config_key, 0.0))
-        values = pd.to_numeric(frame[component.log_column], errors="coerce").fillna(0.0)
+        column = component.log_column
+        if component.name == "pde" and "pde_causal_loss" in frame.columns:
+            column = "pde_causal_loss"
+        values = pd.to_numeric(frame[column], errors="coerce").fillna(0.0)
         weighted[component.name] = values * weight
     return pd.DataFrame(weighted, index=frame.index, dtype=float)
 
@@ -144,6 +147,86 @@ def _plot_process_losses(
     ax_fraction.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=8)
 
 
+def _read_causal_bin_log(path: Path) -> pd.DataFrame:
+    required = {
+        "step",
+        "bin_index",
+        "pde_bin_raw_loss",
+        "causal_weight",
+        "epsilon",
+    }
+    frame = pd.read_csv(path)
+    missing = required.difference(frame.columns)
+    if missing:
+        raise ValueError(f"Causal bin log {path} is missing columns: {sorted(missing)}")
+    return frame
+
+
+def _plot_causal_diagnostics(
+    process_name: str,
+    training_frame: pd.DataFrame,
+    bin_frame: pd.DataFrame,
+    output_path: Path,
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    weights = bin_frame.pivot_table(
+        index="bin_index", columns="step", values="causal_weight", aggfunc="mean"
+    ).sort_index()
+    raw = bin_frame.pivot_table(
+        index="bin_index", columns="step", values="pde_bin_raw_loss", aggfunc="mean"
+    ).sort_index()
+    if weights.empty or raw.empty:
+        raise ValueError(f"Causal bin log for {process_name} contains no plottable rows")
+
+    fig, axes = plt.subplots(2, 2, figsize=(15, 9), constrained_layout=True)
+    weight_image = axes[0, 0].imshow(
+        weights.to_numpy(dtype=float), aspect="auto", origin="lower", vmin=0.0, vmax=1.0
+    )
+    axes[0, 0].set_title("Causal gate weights")
+    axes[0, 0].set_xlabel("Logged step index")
+    axes[0, 0].set_ylabel("Time bin")
+    fig.colorbar(weight_image, ax=axes[0, 0], label="Weight")
+
+    raw_values = np.log10(np.maximum(raw.to_numpy(dtype=float), 1.0e-30))
+    raw_image = axes[0, 1].imshow(raw_values, aspect="auto", origin="lower")
+    axes[0, 1].set_title("Raw PDE loss by time bin")
+    axes[0, 1].set_xlabel("Logged step index")
+    axes[0, 1].set_ylabel("Time bin")
+    fig.colorbar(raw_image, ax=axes[0, 1], label="log10(raw PDE loss)")
+
+    steps = pd.to_numeric(training_frame["step"], errors="coerce")
+    axes[1, 0].plot(steps, training_frame["pde_loss"], label="Raw PDE", linewidth=1.8)
+    axes[1, 0].plot(steps, training_frame["pde_causal_loss"], label="Causal PDE", linewidth=1.8)
+    axes[1, 0].set_yscale("symlog", linthresh=1.0e-12)
+    axes[1, 0].set_title("Raw and causal PDE objectives")
+    axes[1, 0].set_xlabel("Training step")
+    axes[1, 0].set_ylabel("Loss")
+    axes[1, 0].grid(True, alpha=0.25)
+    axes[1, 0].legend()
+
+    for column, label in (
+        ("causal_epsilon", "epsilon"),
+        ("causal_min_weight", "minimum weight"),
+        ("causal_mean_weight", "mean weight"),
+        ("causal_last_weight", "last-bin weight"),
+    ):
+        if column in training_frame.columns:
+            axes[1, 1].plot(steps, training_frame[column], label=label, linewidth=1.6)
+    axes[1, 1].set_title("Causal schedule and gates")
+    axes[1, 1].set_xlabel("Training step")
+    axes[1, 1].grid(True, alpha=0.25)
+    axes[1, 1].legend()
+
+    fig.suptitle(f"{process_name} causal PDE diagnostics", fontsize=15, fontweight="bold")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=180)
+    plt.close(fig)
+
+
 def plot_training_losses(
     config_path: str,
     output_path: Optional[str] = None,
@@ -187,6 +270,14 @@ def plot_training_losses(
     loss_config = config.get("loss", {})
     for row, (process_name, frame) in enumerate(process_frames):
         _plot_process_losses(axes[row][0], axes[row][1], axes[row][2], process_name, frame, loss_config)
+        bin_log_path = logs_dir / f"{process_name}_causal_bins.csv"
+        if bin_log_path.exists() and "pde_causal_loss" in frame.columns:
+            _plot_causal_diagnostics(
+                process_name,
+                frame,
+                _read_causal_bin_log(bin_log_path),
+                figure_path.parent / f"{process_name}_causal_training.png",
+            )
 
     fig.suptitle("Training Loss Breakdown", fontsize=15, fontweight="bold")
     figure_path.parent.mkdir(parents=True, exist_ok=True)

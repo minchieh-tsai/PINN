@@ -201,6 +201,57 @@ def build_collocation_pools(
     return {"interface": interface_pool, "contour": contour_pool, "global": global_pool}
 
 
+def sample_stratified_tau(
+    n: int,
+    num_bins: int,
+    rng: np.random.Generator,
+    margin: float = 1.0e-4,
+) -> np.ndarray:
+    """Sample tau uniformly inside non-empty ordered time bins."""
+
+    if not 1 <= int(num_bins) <= int(n):
+        raise ValueError("num_bins must satisfy 1 <= num_bins <= n")
+    if not np.isfinite(margin) or margin < 0.0 or margin >= 0.5:
+        raise ValueError("margin must be finite and satisfy 0 <= margin < 0.5")
+
+    counts = np.full(num_bins, n // num_bins, dtype=np.int64)
+    remainder = n % num_bins
+    if remainder:
+        counts[rng.permutation(num_bins)[:remainder]] += 1
+    lo = np.maximum(np.arange(num_bins, dtype=np.float64) / num_bins, margin)
+    hi = np.minimum(
+        (np.arange(num_bins, dtype=np.float64) + 1.0) / num_bins,
+        1.0 - margin,
+    )
+    if np.any(hi <= lo):
+        raise ValueError("empty time interval after applying margin")
+    tau = np.concatenate(
+        [rng.uniform(a, b, size=int(count)) for a, b, count in zip(lo, hi, counts)]
+    )
+    rng.shuffle(tau)
+    return np.ascontiguousarray(tau, dtype=np.float64)
+
+
+def _stratified_spatial_counts(
+    batch_size: int,
+    fractions: Tuple[float, float, float],
+) -> np.ndarray:
+    values = np.asarray(fractions, dtype=np.float64)
+    if not np.isfinite(values).all() or np.any(values < 0.0):
+        raise ValueError("collocation fractions must be finite and non-negative")
+    if not np.isclose(float(values.sum()), 1.0, rtol=0.0, atol=1.0e-8):
+        raise ValueError("collocation fractions must sum to 1 for stratified sampling")
+    exact = values * int(batch_size)
+    counts = np.floor(exact).astype(np.int64)
+    remainder = int(batch_size) - int(counts.sum())
+    if remainder:
+        order = np.argsort(-(exact - counts), kind="stable")
+        counts[order[:remainder]] += 1
+    if int(counts.sum()) != int(batch_size):
+        raise RuntimeError("failed to preserve collocation sampling budget")
+    return counts
+
+
 def sample_collocation_indices(
     pools: Mapping[str, np.ndarray],
     batch_size: int,
@@ -208,31 +259,63 @@ def sample_collocation_indices(
     contour_fraction: float,
     global_fraction: float,
     rng: np.random.Generator,
+    *,
+    time_sampling: str = "iid",
+    num_time_bins: int = 1,
+    tau_margin: float = 1.0e-4,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    n_interface = int(round(batch_size * max(interface_fraction, 0.0)))
-    n_contour = int(round(batch_size * max(contour_fraction, 0.0)))
-    requested_global = int(round(batch_size * max(global_fraction, 0.0)))
-    n_global = max(0, batch_size - n_interface - n_contour)
-    if requested_global > n_global and n_interface + n_contour + requested_global <= batch_size:
-        n_global = requested_global
+    mode = str(time_sampling).lower()
+    if mode not in {"iid", "stratified"}:
+        raise ValueError("time_sampling must be 'iid' or 'stratified'")
 
     def choose(pool_name: str, size: int) -> np.ndarray:
         pool = np.asarray(pools.get(pool_name, pools["global"]), dtype=np.int64)
         if pool.size == 0:
             pool = np.asarray(pools["global"], dtype=np.int64)
-        return rng.choice(pool, size=size, replace=pool.size < size) if size > 0 else np.empty(0, dtype=np.int64)
+        return (
+            rng.choice(pool, size=size, replace=pool.size < size)
+            if size > 0
+            else np.empty(0, dtype=np.int64)
+        )
 
+    if mode == "iid":
+        # Preserve the historical allocation and RNG path byte-for-byte in behavior.
+        n_interface = int(round(batch_size * max(interface_fraction, 0.0)))
+        n_contour = int(round(batch_size * max(contour_fraction, 0.0)))
+        requested_global = int(round(batch_size * max(global_fraction, 0.0)))
+        n_global = max(0, batch_size - n_interface - n_contour)
+        if requested_global > n_global and n_interface + n_contour + requested_global <= batch_size:
+            n_global = requested_global
+        indices = np.concatenate(
+            [
+                choose("interface", n_interface),
+                choose("contour", n_contour),
+                choose("global", n_global),
+            ]
+        ).astype(np.int64)
+        if indices.size < batch_size:
+            indices = np.concatenate([indices, choose("global", batch_size - indices.size)])
+        rng.shuffle(indices)
+        tau = rng.uniform(tau_margin, 1.0 - tau_margin, size=indices.size).astype(np.float64)
+        return indices, tau
+
+    if batch_size <= 0:
+        raise ValueError("collocation_batch_size must be positive for stratified sampling")
+    counts = _stratified_spatial_counts(
+        batch_size,
+        (interface_fraction, contour_fraction, global_fraction),
+    )
     indices = np.concatenate(
         [
-            choose("interface", n_interface),
-            choose("contour", n_contour),
-            choose("global", n_global),
+            choose("interface", int(counts[0])),
+            choose("contour", int(counts[1])),
+            choose("global", int(counts[2])),
         ]
     ).astype(np.int64)
-    if indices.size < batch_size:
-        indices = np.concatenate([indices, choose("global", batch_size - indices.size)])
+    if indices.size != batch_size:
+        raise RuntimeError("stratified spatial sampling changed the collocation budget")
     rng.shuffle(indices)
-    tau = rng.uniform(1.0e-4, 1.0 - 1.0e-4, size=indices.size).astype(np.float64)
+    tau = sample_stratified_tau(indices.size, num_time_bins, rng, margin=tau_margin)
     return indices, tau
 
 

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import csv
+import json
+import platform
+import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Tuple
 
@@ -11,13 +15,16 @@ import torch
 
 from epi_pinn.baseline import estimate_average_rate_from_pair
 from epi_pinn.config import (
+    CausalTrainingConfig,
     average_rate,
+    causal_training_config,
     device_name,
     load_config,
     output_dir,
     process_config,
     project_root_from_config_path,
     rate_reference,
+    save_config,
     schedule_seconds,
 )
 from epi_pinn.contour import extract_contour20
@@ -30,6 +37,8 @@ from epi_pinn.losses import (
     endpoint_sdf_loss,
     levelset_derivatives,
     normal_consistency_loss,
+    causal_pde_reduction,
+    pde_residual,
     pde_residual_loss,
     sign_loss,
     velocity_jacobian_loss,
@@ -184,6 +193,7 @@ def _sample_training_batch(
     use_smoothness_terms: bool,
     smoothness_band_distance: float,
     rng: np.random.Generator,
+    causal_config: CausalTrainingConfig | None = None,
 ) -> Dict[str, np.ndarray]:
     batch = {
         "endpoint_indices": sample_endpoint_indices(
@@ -202,6 +212,8 @@ def _sample_training_batch(
             collocation_contour_fraction,
             collocation_global_fraction,
             rng,
+            time_sampling=(causal_config.time_sampling if causal_config else "iid"),
+            num_time_bins=(causal_config.num_bins if causal_config else 1),
         )
         batch["collocation_indices"] = collocation_indices
         batch["collocation_tau"] = collocation_tau
@@ -223,7 +235,10 @@ def _compute_training_losses(
     device: str,
     loss_weights: Mapping[str, float],
     use_physics_terms: bool,
+    causal_config: CausalTrainingConfig | None = None,
+    causal_epsilon: float = 0.0,
 ) -> Dict[str, torch.Tensor]:
+    causal = causal_config or CausalTrainingConfig()
     endpoint_indices = batch["endpoint_indices"]
     features = torch.as_tensor(item["features"][endpoint_indices], dtype=dtype, device=device)
     raw_phi0 = torch.as_tensor(item["raw_phi0"][endpoint_indices], dtype=dtype, device=device)
@@ -238,12 +253,18 @@ def _compute_training_losses(
     mae = endpoint_mae_loss(phi_pred, phi_target)
     zero = torch.zeros((), dtype=dtype, device=device)
     pde = zero
+    pde_causal = zero
     eikonal = zero
     sign = zero
     velocity_jacobian = zero
     curvature_velocity = zero
     normal_consistency = zero
     velocity_smoothness = zero
+    causal_scale = 1.0
+    causal_weights = torch.empty(0, dtype=dtype, device=device)
+    causal_bin_losses = torch.empty(0, dtype=dtype, device=device)
+    causal_gate_losses = torch.empty(0, dtype=torch.float64, device=device)
+    causal_bin_counts = torch.empty(0, dtype=torch.long, device=device)
     loss = loss_weights["sdf"] * sdf + loss_weights["dice"] * dice + loss_weights["mae"] * mae
 
     if "smoothness_stencils" in batch:
@@ -295,8 +316,12 @@ def _compute_training_losses(
         collocation_tau = batch["collocation_tau"]
         collocation_features_np = item["features"][collocation_indices].copy()
         collocation_features_np[:, 2] = collocation_tau
-        collocation_features = torch.as_tensor(collocation_features_np, dtype=dtype, device=device).requires_grad_(True)
-        collocation_raw_phi0 = torch.as_tensor(item["raw_phi0"][collocation_indices], dtype=dtype, device=device)
+        collocation_features = torch.as_tensor(
+            collocation_features_np, dtype=dtype, device=device
+        ).requires_grad_(True)
+        collocation_raw_phi0 = torch.as_tensor(
+            item["raw_phi0"][collocation_indices], dtype=dtype, device=device
+        )
         collocation_phi, collocation_velocity = model(
             collocation_features,
             contour,
@@ -313,7 +338,30 @@ def _compute_training_losses(
             item["length_x"],
             item["length_y"],
         )
-        pde = pde_residual_loss(phi_x, phi_y, phi_t, collocation_velocity)
+        if causal.diagnostics_enabled:
+            residual = pde_residual(phi_x, phi_y, phi_t, collocation_velocity)
+            causal_scale = (
+                1.0
+                if causal.gate_scale == "raw"
+                else max(abs(float(item["average_rate"])), causal.rate_floor)
+            )
+            reduction = causal_pde_reduction(
+                residual,
+                collocation_features[:, 2],
+                num_bins=causal.num_bins,
+                epsilon=causal_epsilon,
+                scale=causal_scale,
+            )
+            pde = reduction["raw"]
+            pde_causal = reduction["causal"]
+            causal_weights = reduction["weights"]
+            causal_bin_losses = reduction["per_bin"]
+            causal_gate_losses = reduction["gate_loss"]
+            causal_bin_counts = reduction["counts"]
+        else:
+            pde = pde_residual_loss(phi_x, phi_y, phi_t, collocation_velocity)
+            pde_causal = pde
+
         eikonal = eikonal_loss(phi_x, phi_y)
         sign = sign_loss(phi_t, float(item["process_sign"]))
         if loss_weights["velocity_jacobian"] > 0.0:
@@ -333,29 +381,109 @@ def _compute_training_losses(
             curvature_velocity = curvature_velocity_loss(velocity_components["curvature"])
         loss = (
             loss
-            + loss_weights["pde"] * pde
+            + loss_weights["pde"] * pde_causal
             + loss_weights["eikonal"] * eikonal
             + loss_weights["sign"] * sign
             + loss_weights["velocity_jacobian"] * velocity_jacobian
             + loss_weights["curvature_velocity"] * curvature_velocity
         )
 
+    loss_unweighted_pde = loss + loss_weights["pde"] * (pde - pde_causal)
     return {
         "loss": loss,
+        "loss_unweighted_pde": loss_unweighted_pde,
         "sdf": sdf,
         "dice": dice,
         "mae": mae,
         "pde": pde,
+        "pde_causal": pde_causal,
         "eikonal": eikonal,
         "sign": sign,
         "velocity_jacobian": velocity_jacobian,
         "curvature_velocity": curvature_velocity,
         "normal_consistency": normal_consistency,
         "velocity_smoothness": velocity_smoothness,
+        "causal_epsilon": torch.tensor(float(causal_epsilon), dtype=dtype, device=device),
+        "causal_scale": torch.tensor(float(causal_scale), dtype=dtype, device=device),
+        "causal_weights": causal_weights,
+        "causal_bin_losses": causal_bin_losses,
+        "causal_gate_losses": causal_gate_losses,
+        "causal_bin_counts": causal_bin_counts,
     }
 
 
-def _append_log_row(rows: List[LossRow], step: int, item: Mapping[str, Any], losses: Mapping[str, torch.Tensor], model: torch.nn.Module) -> None:
+TRAINING_LOG_HEADER = [
+    "step",
+    "transition_id",
+    "loss",
+    "sdf_loss",
+    "dice_loss",
+    "mae_loss",
+    "pde_loss",
+    "eikonal_loss",
+    "sign_loss",
+    "velocity_jacobian_loss",
+    "curvature_velocity_loss",
+    "normal_consistency_loss",
+    "velocity_smoothness_loss",
+    "beta_kappa",
+    "transport_alpha",
+    "transport_ld",
+    "pde_causal_loss",
+    "loss_unweighted_pde",
+    "causal_epsilon",
+    "causal_stage",
+    "causal_scale",
+    "causal_min_weight",
+    "causal_mean_weight",
+    "causal_last_weight",
+    "causal_last_bin_raw_loss",
+    "causal_gate_open",
+    "causal_zero_weight_bins",
+]
+LEGACY_TRAINING_LOG_HEADER = TRAINING_LOG_HEADER[:16]
+
+CAUSAL_BIN_LOG_HEADER = [
+    "step",
+    "transition_id",
+    "bin_index",
+    "tau_lo",
+    "tau_hi",
+    "point_count",
+    "pde_bin_raw_loss",
+    "pde_bin_gate_loss",
+    "causal_weight",
+    "epsilon",
+    "scale",
+]
+
+
+def _detached_values(tensor: torch.Tensor) -> list[float]:
+    return tensor.detach().cpu().reshape(-1).tolist()
+
+
+def _append_log_row(
+    rows: List[LossRow],
+    step: int,
+    item: Mapping[str, Any],
+    losses: Mapping[str, torch.Tensor],
+    model: torch.nn.Module,
+    *,
+    causal_stage: int = 0,
+    convergence_delta: float = 0.99,
+) -> None:
+    weights = _detached_values(losses["causal_weights"])
+    bin_losses = _detached_values(losses["causal_bin_losses"])
+    epsilon = float(losses["causal_epsilon"].detach().cpu())
+    min_weight = min(weights) if weights else 1.0
+    mean_weight = float(np.mean(weights)) if weights else 1.0
+    last_weight = weights[-1] if weights else 1.0
+    last_bin_loss = bin_losses[-1] if bin_losses else float(losses["pde"].detach().cpu())
+    gate_open = bool(
+        epsilon > 0.0
+        and len(weights) > 1
+        and min_weight > float(convergence_delta)
+    )
     rows.append(
         (
             step,
@@ -374,33 +502,143 @@ def _append_log_row(rows: List[LossRow], step: int, item: Mapping[str, Any], los
             current_beta_kappa(model),
             current_transport_alpha(model),
             current_transport_ld(model),
+            float(losses["pde_causal"].detach().cpu()),
+            float(losses["loss_unweighted_pde"].detach().cpu()),
+            epsilon,
+            int(causal_stage),
+            float(losses["causal_scale"].detach().cpu()),
+            min_weight,
+            mean_weight,
+            last_weight,
+            last_bin_loss,
+            int(gate_open),
+            int(sum(value == 0.0 for value in weights)),
         )
     )
 
 
-def _save_checkpoint(model: torch.nn.Module, path: Path, process_name: str, best_loss: float, config: Mapping[str, Any]) -> None:
+def _append_causal_bin_rows(
+    rows: List[Dict[str, Any]],
+    step: int,
+    item: Mapping[str, Any],
+    losses: Mapping[str, torch.Tensor],
+) -> None:
+    counts = [int(value) for value in _detached_values(losses["causal_bin_counts"])]
+    raw_losses = _detached_values(losses["causal_bin_losses"])
+    gate_losses = _detached_values(losses["causal_gate_losses"])
+    weights = _detached_values(losses["causal_weights"])
+    if not counts:
+        return
+    epsilon = float(losses["causal_epsilon"].detach().cpu())
+    scale = float(losses["causal_scale"].detach().cpu())
+    num_bins = len(counts)
+    for index in range(num_bins):
+        rows.append(
+            {
+                "step": int(step),
+                "transition_id": str(item["id"]),
+                "bin_index": index,
+                "tau_lo": index / num_bins,
+                "tau_hi": (index + 1) / num_bins,
+                "point_count": counts[index],
+                "pde_bin_raw_loss": raw_losses[index],
+                "pde_bin_gate_loss": gate_losses[index],
+                "causal_weight": weights[index],
+                "epsilon": epsilon,
+                "scale": scale,
+            }
+        )
+
+
+def _should_log_step(step: int, total_steps: int, log_every: int, transition_count: int) -> bool:
+    if step == 1 or step == total_steps:
+        return True
+    if log_every <= 0:
+        raise ValueError("training.log_every must be positive")
+    position = step % log_every
+    return position == 0 or position > log_every - min(transition_count, log_every)
+
+
+def _runtime_metadata(config_path: str, device: str, dtype: torch.dtype) -> Dict[str, Any]:
+    root = project_root_from_config_path(config_path)
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        git_sha = "unknown"
+    return {
+        "git_sha": git_sha,
+        "python_version": platform.python_version(),
+        "torch_version": torch.__version__,
+        "device": str(device),
+        "dtype": str(dtype),
+    }
+
+
+def _save_checkpoint(
+    model: torch.nn.Module,
+    path: Path,
+    process_name: str,
+    best_loss: float,
+    config: Mapping[str, Any],
+    *,
+    checkpoint_selection: str = "legacy",
+    selection_step: int | None = None,
+    runtime_metadata: Mapping[str, Any] | None = None,
+) -> None:
     torch.save(
         {
             "model_state_dict": model.state_dict(),
             "process_name": process_name,
             "best_loss": best_loss,
             "config": config,
+            "checkpoint_selection": checkpoint_selection,
+            "selection_step": selection_step,
+            "runtime_metadata": dict(runtime_metadata or {}),
         },
         path,
     )
 
 
+def _validate_causal_training_contract(
+    causal: CausalTrainingConfig,
+    *,
+    collocation_batch_size: int,
+    pde_weight: float,
+    use_lbfgs: bool,
+    lbfgs_steps: int,
+) -> None:
+    if causal.enabled and (collocation_batch_size <= 0 or pde_weight <= 0.0):
+        raise ValueError("causal training requires positive collocation_batch_size and loss.pde")
+    if causal.diagnostics_enabled and collocation_batch_size < causal.num_bins:
+        raise ValueError("collocation_batch_size must be at least training.causal.num_bins")
+    if causal.time_sampling == "stratified" and use_lbfgs and lbfgs_steps > 0:
+        raise ValueError("LBFGS is not supported with stratified or causal PDE training")
+
+
 def train_process(config_path: str, process_name: str, infer_missing_rates: bool = False) -> Path:
+    started_at = time.time()
     config = load_config(config_path)
     root = project_root_from_config_path(config_path)
     states = load_state_arrays(config, base_dir=root)
     training_cfg = config.get("training", {})
     loss_cfg = config.get("loss", {})
     sampling_cfg = config.get("sampling", {})
+    causal_cfg = causal_training_config(config)
+    checkpoint_selection = str(training_cfg.get("checkpoint_selection", "legacy")).lower()
+    if checkpoint_selection not in {"legacy", "final"}:
+        raise ValueError("training.checkpoint_selection must be 'legacy' or 'final'")
+
     device = device_name(config)
     dtype = torch_dtype(training_cfg.get("dtype", "float64"))
-    torch.manual_seed(int(training_cfg.get("seed", 42)))
-    rng = np.random.default_rng(int(training_cfg.get("seed", 42)))
+    seed = int(training_cfg.get("seed", 42))
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    runtime_metadata = _runtime_metadata(config_path, device, dtype)
 
     prepared = _prepare_transitions(config, states, process_name, infer_missing_rates)
     model = make_model(process_name, config).to(device=device, dtype=dtype)
@@ -419,6 +657,8 @@ def train_process(config_path: str, process_name: str, infer_missing_rates: bool
     collocation_interface_fraction = float(sampling_cfg.get("collocation_interface_fraction", 0.60))
     collocation_contour_fraction = float(sampling_cfg.get("collocation_contour_fraction", 0.20))
     collocation_global_fraction = float(sampling_cfg.get("collocation_global_fraction", 0.20))
+    use_lbfgs = bool(training_cfg.get("use_lbfgs", False))
+    lbfgs_steps = int(training_cfg.get("lbfgs_steps", 0))
 
     loss_weights = {
         "sdf": float(loss_cfg.get("sdf", 1.0)),
@@ -432,16 +672,20 @@ def train_process(config_path: str, process_name: str, infer_missing_rates: bool
         "normal_consistency": float(loss_cfg.get("normal_consistency", 0.0)),
         "velocity_smoothness": float(loss_cfg.get("velocity_smoothness", 0.0)),
     }
-    use_physics_terms = collocation_batch_size > 0 and (
-        loss_weights["pde"] > 0.0
-        or loss_weights["eikonal"] > 0.0
-        or loss_weights["sign"] > 0.0
-        or loss_weights["velocity_jacobian"] > 0.0
-        or loss_weights["curvature_velocity"] > 0.0
+    use_physics_terms = collocation_batch_size > 0 and any(
+        loss_weights[name] > 0.0
+        for name in ("pde", "eikonal", "sign", "velocity_jacobian", "curvature_velocity")
     )
     use_smoothness_terms = smoothness_batch_size > 0 and (
         loss_weights["normal_consistency"] > 0.0
         or loss_weights["velocity_smoothness"] > 0.0
+    )
+    _validate_causal_training_contract(
+        causal_cfg,
+        collocation_batch_size=collocation_batch_size,
+        pde_weight=loss_weights["pde"],
+        use_lbfgs=use_lbfgs,
+        lbfgs_steps=lbfgs_steps,
     )
 
     out_dir = output_dir(config, root)
@@ -450,12 +694,19 @@ def train_process(config_path: str, process_name: str, infer_missing_rates: bool
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{process_name}_training.csv"
+    bin_log_path = log_dir / f"{process_name}_causal_bins.csv"
     best_path = checkpoint_dir / f"{process_name}_best.pt"
+    last_path = checkpoint_dir / f"{process_name}_last.pt"
 
     best_loss = float("inf")
+    final_loss = float("nan")
+    final_step = 0
     rows: List[LossRow] = []
+    bin_rows: List[Dict[str, Any]] = []
+
     for step in range(1, steps + 1):
         item = prepared[(step - 1) % len(prepared)]
+        epsilon, causal_stage = causal_cfg.effective_epsilon(step, steps)
         batch = _sample_training_batch(
             item,
             batch_size,
@@ -469,29 +720,75 @@ def train_process(config_path: str, process_name: str, infer_missing_rates: bool
             use_smoothness_terms,
             smoothness_band_distance,
             rng,
+            causal_config=causal_cfg,
         )
         optimizer.zero_grad(set_to_none=True)
-        losses = _compute_training_losses(model, item, batch, dtype, device, loss_weights, use_physics_terms)
+        losses = _compute_training_losses(
+            model,
+            item,
+            batch,
+            dtype,
+            device,
+            loss_weights,
+            use_physics_terms,
+            causal_config=causal_cfg,
+            causal_epsilon=epsilon,
+        )
         losses["loss"].backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+        if grad_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         optimizer.step()
 
-        loss_value = float(losses["loss"].detach().cpu())
-        if step % log_every == 0 or step == 1:
-            _append_log_row(rows, step, item, losses, model)
+        final_loss = float(losses["loss"].detach().cpu())
+        final_step = step
+        should_log = (
+            _should_log_step(step, steps, log_every, len(prepared))
+            if causal_cfg.diagnostics_enabled
+            else step % log_every == 0 or step == 1
+        )
+        if should_log:
+            _append_log_row(
+                rows,
+                step,
+                item,
+                losses,
+                model,
+                causal_stage=causal_stage,
+                convergence_delta=causal_cfg.convergence_delta,
+            )
+            if causal_cfg.diagnostics_enabled:
+                _append_causal_bin_rows(bin_rows, step, item, losses)
             print(
                 f"[{process_name}] step={step}/{steps} transition={item['id']} "
-                f"loss={loss_value:.6g} beta_kappa={current_beta_kappa(model):.6g} "
-                f"alpha_transport={current_transport_alpha(model):.6g} Ld={current_transport_ld(model):.6g}",
+                f"loss={final_loss:.6g} pde_raw={float(losses['pde'].detach().cpu()):.6g} "
+                f"pde_causal={float(losses['pde_causal'].detach().cpu()):.6g} "
+                f"epsilon={epsilon:.6g} beta_kappa={current_beta_kappa(model):.6g}",
                 flush=True,
             )
-        if loss_value < best_loss or step % checkpoint_every == 0:
-            if loss_value < best_loss:
-                best_loss = loss_value
-            _save_checkpoint(model, best_path, process_name, best_loss, config)
+        if checkpoint_selection == "legacy" and final_loss < best_loss:
+            best_loss = final_loss
+            _save_checkpoint(
+                model,
+                best_path,
+                process_name,
+                best_loss,
+                config,
+                checkpoint_selection="legacy",
+                selection_step=step,
+                runtime_metadata=runtime_metadata,
+            )
+        elif checkpoint_selection == "legacy" and checkpoint_every > 0 and step % checkpoint_every == 0:
+            _save_checkpoint(
+                model,
+                best_path,
+                process_name,
+                best_loss,
+                config,
+                checkpoint_selection="legacy",
+                selection_step=step,
+                runtime_metadata=runtime_metadata,
+            )
 
-    use_lbfgs = bool(training_cfg.get("use_lbfgs", False))
-    lbfgs_steps = int(training_cfg.get("lbfgs_steps", 0))
     if use_lbfgs and lbfgs_steps > 0:
         lbfgs = torch.optim.LBFGS(
             model.parameters(),
@@ -516,57 +813,110 @@ def train_process(config_path: str, process_name: str, infer_missing_rates: bool
                 use_smoothness_terms,
                 smoothness_band_distance,
                 rng,
+                causal_config=causal_cfg,
             )
             latest_losses: Dict[str, torch.Tensor] = {}
 
             def closure() -> torch.Tensor:
                 lbfgs.zero_grad(set_to_none=True)
-                losses = _compute_training_losses(model, item, batch, dtype, device, loss_weights, use_physics_terms)
-                losses["loss"].backward()
+                closure_losses = _compute_training_losses(
+                    model,
+                    item,
+                    batch,
+                    dtype,
+                    device,
+                    loss_weights,
+                    use_physics_terms,
+                    causal_config=causal_cfg,
+                )
+                closure_losses["loss"].backward()
                 if grad_clip > 0.0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 latest_losses.clear()
-                latest_losses.update(losses)
-                return losses["loss"]
+                latest_losses.update(closure_losses)
+                return closure_losses["loss"]
 
             lbfgs.step(closure)
             losses = latest_losses
-            loss_value = float(losses["loss"].detach().cpu())
-            if global_step % log_every == 0 or lbfgs_step == 1:
+            final_loss = float(losses["loss"].detach().cpu())
+            final_step = global_step
+            should_log = (
+                _should_log_step(global_step, steps + lbfgs_steps, log_every, len(prepared))
+                if causal_cfg.diagnostics_enabled
+                else global_step % log_every == 0 or lbfgs_step == 1
+            )
+            if should_log:
                 _append_log_row(rows, global_step, item, losses, model)
                 print(
-                    f"[{process_name}] lbfgs_step={lbfgs_step}/{lbfgs_steps} global_step={global_step} "
-                    f"transition={item['id']} loss={loss_value:.6g} "
-                    f"beta_kappa={current_beta_kappa(model):.6g} "
-                    f"alpha_transport={current_transport_alpha(model):.6g} Ld={current_transport_ld(model):.6g}",
+                    f"[{process_name}] lbfgs_step={lbfgs_step}/{lbfgs_steps} "
+                    f"transition={item['id']} loss={final_loss:.6g}",
                     flush=True,
                 )
-            if loss_value < best_loss or global_step % checkpoint_every == 0:
-                if loss_value < best_loss:
-                    best_loss = loss_value
-                _save_checkpoint(model, best_path, process_name, best_loss, config)
+            if checkpoint_selection == "legacy" and final_loss < best_loss:
+                best_loss = final_loss
+                _save_checkpoint(
+                    model,
+                    best_path,
+                    process_name,
+                    best_loss,
+                    config,
+                    checkpoint_selection="legacy",
+                    selection_step=global_step,
+                    runtime_metadata=runtime_metadata,
+                )
+
+    if checkpoint_selection == "final":
+        best_loss = final_loss
+        for path in (last_path, best_path):
+            _save_checkpoint(
+                model,
+                path,
+                process_name,
+                final_loss,
+                config,
+                checkpoint_selection="final",
+                selection_step=final_step,
+                runtime_metadata=runtime_metadata,
+            )
 
     with log_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(
-            [
-                "step",
-                "transition_id",
-                "loss",
-                "sdf_loss",
-                "dice_loss",
-                "mae_loss",
-                "pde_loss",
-                "eikonal_loss",
-                "sign_loss",
-                "velocity_jacobian_loss",
-                "curvature_velocity_loss",
-                "normal_consistency_loss",
-                "velocity_smoothness_loss",
-                "beta_kappa",
-                "transport_alpha",
-                "transport_ld",
-            ]
-        )
-        writer.writerows(rows)
+        if causal_cfg.diagnostics_enabled:
+            writer.writerow(TRAINING_LOG_HEADER)
+            writer.writerows(rows)
+        else:
+            writer.writerow(LEGACY_TRAINING_LOG_HEADER)
+            writer.writerows(row[: len(LEGACY_TRAINING_LOG_HEADER)] for row in rows)
+    if causal_cfg.diagnostics_enabled:
+        with bin_log_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=CAUSAL_BIN_LOG_HEADER)
+            writer.writeheader()
+            writer.writerows(bin_rows)
+
+    resolved_config_path = out_dir / "resolved_config.yaml"
+    save_config(config, str(resolved_config_path))
+    manifest = {
+        "process_name": process_name,
+        "seed": seed,
+        "adam_steps": steps,
+        "lbfgs_steps": lbfgs_steps if use_lbfgs else 0,
+        "collocation_batch_size": collocation_batch_size,
+        "adam_collocation_points": steps * collocation_batch_size if use_physics_terms else 0,
+        "causal": {
+            "enabled": causal_cfg.enabled,
+            "time_sampling": causal_cfg.time_sampling,
+            "num_bins": causal_cfg.num_bins,
+            "epsilon_mode": causal_cfg.epsilon_mode,
+        },
+        "checkpoint_selection": checkpoint_selection,
+        "selection_step": final_step if checkpoint_selection == "final" else None,
+        "training_transitions": [str(item["id"]) for item in prepared],
+        "infer_missing_rates": bool(infer_missing_rates),
+        "final_loss": final_loss,
+        "best_loss": best_loss,
+        "wall_time_seconds": time.time() - started_at,
+        "runtime": runtime_metadata,
+    }
+    with (out_dir / f"{process_name}_training_manifest.json").open("w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, indent=2, sort_keys=True)
     return best_path

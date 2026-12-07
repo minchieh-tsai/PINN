@@ -194,10 +194,81 @@ loss share:
 artifacts/figures/training_loss_breakdown.png
 ```
 
+## P2 Causal PDE Training
+
+P2 is an optional research ablation that stratifies each transition's local
+time `tau` and uses detached prefix weights on the PDE residual. It does not
+change the PINN architecture, endpoint supervision, hard initial condition,
+velocity law, rollout schedule, or the total collocation budget. Existing YAML
+files without `training.causal` retain the legacy IID path.
+
+The implementation is an independent rewrite based on the method description,
+not copied from the CausalPINNs repository. The original authors' repository
+states non-commercial licensing and patent restrictions. Confirm the applicable
+license and patent scope with the rights holder or legal counsel before any
+commercial or production use; an independent implementation does not itself
+grant patent rights.
+
+Controlled configs use the same full-physics settings and final-checkpoint
+protocol. The main comparison is B2 versus A1; A1 versus A0 isolates the effect
+of stratified sampling:
+
+```text
+configs/ablation_p2_a0_iid.yaml
+configs/ablation_p2_a1_stratified.yaml
+configs/ablation_p2_b1_eps01.yaml
+configs/ablation_p2_b2_eps1.yaml
+configs/ablation_p2_b3_eps10.yaml
+```
+
+Run one experiment, replacing `CFG` with another P2 config as needed:
+
+```bash
+CFG=configs/ablation_p2_b2_eps1.yaml
+python scripts/preprocess_data.py --config "$CFG" --split all
+python scripts/train_deposition.py --config "$CFG" --infer-missing-rates
+python scripts/train_etch.py --config "$CFG" --infer-missing-rates
+python scripts/predict_train_range.py --config "$CFG" --infer-missing-rates
+python scripts/run_rollout.py --config "$CFG" --infer-missing-rates
+python scripts/evaluate_holdout.py --config "$CFG"
+python scripts/evaluate_causal_residuals.py --config "$CFG" --infer-missing-rates
+python scripts/plot_training_losses.py --config "$CFG"
+```
+
+P2 training writes raw and causal PDE values to the normal training CSV, plus
+`logs/<process>_causal_bins.csv`. The plotting command uses the causal PDE value
+for weighted contribution plots when present and creates
+`figures/<process>_causal_training.png`. Final mode writes both
+`<process>_last.pt` and the loader-compatible `<process>_best.pt`; the latter is
+the final model, not a claim that it has the lowest stochastic training loss.
+
+The fixed probe uses deterministic evaluation-only stratified points and writes
+per-bin CSV and JSON summaries under `metrics/`. A lower causally weighted loss
+alone is not evidence of better contours. Compare raw residual probes,
+in-sample replay, and rollout contour metrics. If `5M/5E` have already been used
+for CMA-ES or hyperparameter selection, report them as calibration data rather
+than an unbiased holdout.
+
 ## Tests
 
 Run the CMA-ES optimizer unit and resume tests with:
 
 ```bash
 python -m unittest tests/test_cmaes_time_optimization.py
+```
+
+Run the causal unit, wiring, plotting, and synthetic-physics tests with:
+
+```bash
+python -m unittest \
+  tests/test_causal_training.py \
+  tests/test_causal_sampling.py \
+  tests/test_causal_integration.py \
+  tests/test_training_plots.py
+```
+
+Run the complete suite with:
+
+```bash
+python -m unittest discover -s tests
 ```
